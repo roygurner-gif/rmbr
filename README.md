@@ -32,11 +32,24 @@ Built for operators who don't want Trello + Notion + Todoist + Gmail + Calendar 
 
 | Pane | Source |
 |---|---|
-| **Kanban board** (TODO / DOING / DONE) | Local JSON, persists in browser |
+| **Kanban board** (TODO / DOING / DONE) | SQLite on your machine (`~/.rmbr/rmbr.db`) |
+| **Wallet dock** (insurance, IDs, Rx, emergency contacts) | Same SQLite file |
 | **Email** (real vs spam, multi-account) | IMAP, or SSH to your VPS Dovecot maildirs |
 | **Calendar** (next 7 days) | macOS Calendar via `icalBuddy` |
 | **Bank balance + next bill** | Manual (POST `/api/balance`) — no scraping |
 | **Ask RMBR** (chat with your dashboard state) | Local OpenAI-compatible LLM endpoint (MLX / Ollama / vLLM / llama.cpp) |
+
+## Runs air-gapped
+
+RMBR is two files and the Python standard library. The page loads nothing from the internet: no CDN, no web fonts, no analytics, no telemetry. That makes it a fit for offline and sneakernet machines:
+
+- **Install by copying.** Put `rmbr.py` and `kanban.html` on removable media, copy them over, run `python3 rmbr.py`. No `pip`, no package mirror.
+- **Works offline:** board, wallet dock, balance, and Ask RMBR (against a model running on the same machine).
+- **Needs a network or a Mac:** the email pane (IMAP / SSH) and calendar pane (`icalBuddy`). Leave them unconfigured and they stay empty.
+- **Back up or move your data** by copying one file, `~/.rmbr/rmbr.db`.
+- **Loopback-only by default**, so nothing listens on the network unless you set `RMBR_HOST` and a token.
+
+If the machine sits on a controlled network, follow that network's software approval process before installing; small and dependency-free makes the review easier, not optional.
 
 ## Install
 
@@ -48,6 +61,8 @@ python3 rmbr.py
 ```
 
 Open <http://localhost:8889>.
+
+Your board lives in `~/.rmbr/rmbr.db` (owner-only permissions). Upgrading from a version that kept the board in the browser? Open the new version once in that same browser and it imports the old board automatically; the browser copy is left in place as a backup.
 
 ### Requirements
 - Python 3.9+ (stdlib only — no pip install)
@@ -71,7 +86,7 @@ Open <http://localhost:8889>.
 }
 ```
 
-Env overrides: `RMBR_PORT`, `RMBR_CONFIG`, `RMBR_VPS_HOST`, `RMBR_HOST`, `RMBR_TOKEN`, `RMBR_ALLOWED_HOSTS` (see Security).
+Env overrides: `RMBR_PORT`, `RMBR_CONFIG`, `RMBR_DB` (database path), `RMBR_VPS_HOST`, `RMBR_HOST`, `RMBR_TOKEN`, `RMBR_ALLOWED_HOSTS` (see Security).
 
 ## API
 
@@ -81,6 +96,8 @@ Env overrides: `RMBR_PORT`, `RMBR_CONFIG`, `RMBR_VPS_HOST`, `RMBR_HOST`, `RMBR_T
 | `/old` | GET | Legacy dashboard UI |
 | `/health` | GET | `{"status": "OK"}` |
 | `/api/status` | GET | Full state JSON |
+| `/api/board` | GET | Board + dock + `version` |
+| `/api/board` | POST | `{"board": {"todo": [], "doing": [], "done": []}, "dock": [], "version": 3}` → saves; `409` with the current board if `version` is stale |
 | `/api/emails` | GET | Email list |
 | `/api/calendar` | GET | Re-pull calendar |
 | `/api/refresh` | GET | Re-pull email + calendar |
@@ -103,7 +120,8 @@ RMBR holds your mail, calendar and balance, so it is locked to your machine by d
 - **One screen.** Not a kanban app you also have to keep open alongside email + calendar.
 - **Ask anything.** "What's on the board, what bills are due, what emails matter — pick one." That query works because the LLM has the full state as context.
 - **Terminal aesthetic.** If `htop` is more comforting than Notion, this is for you.
-- **Hackable.** ~600 lines of Python, no framework, no ORM, no build step.
+- **Runs offline.** Two files, stdlib only, nothing fetched from the internet. Works on an air-gapped box.
+- **Hackable.** ~800 lines of Python, no framework, no ORM, no build step.
 
 ## License
 
