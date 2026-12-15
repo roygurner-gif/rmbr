@@ -100,6 +100,69 @@ def test_nuke_deletes_only_spam_files(monkeypatch, tmp_path):
     assert all("_path" not in e for e in mod.public_emails(emails))
 
 
+DOVECOT = "/var/mail/vhosts/ex.com/roy/Maildir/new/1700000000.M123P456.mail,S=4321,W=4400"
+
+
+@pytest.mark.parametrize("path,ok", [
+    (DOVECOT, True),                                                          # real Dovecot name
+    ("/var/mail/vhosts/ex.com/r+tag/Maildir/new/1700.M1.host", True),
+    (DOVECOT + "\n", False),                                                  # "$" would accept this
+    ("/var/mail/vhosts/../etc/Maildir/new/1700.M1.host", False),              # traversal
+    ("/var/mail/vhosts/ex.com/../Maildir/new/1700.M1.host", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/..", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/-rf", False),                   # option-looking
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/a$(id)", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/a`id`", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/a b", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/a'b", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/new/a|b", False),
+    ("/var/mail/vhosts/ex.com/roy/Maildir/cur/1700.M1.host:2,S", False),      # cur/ not allowed
+])
+def test_maildir_whitelist(monkeypatch, tmp_path, path, ok):
+    mod = load(monkeypatch, tmp_path)
+    assert bool(mod._MAILDIR_FILE.fullmatch(path)) is ok
+    assert mod.spam_paths([{"spam": True, "_path": path}]) == ([path] if ok else [])
+
+
+def test_delete_remote_never_puts_paths_in_the_command(monkeypatch, tmp_path):
+    mod = load(monkeypatch, tmp_path)
+    mod.CONFIG.update(vps_host="vps.example.com", vps_ssh_user="root")
+    calls = []
+
+    class R:
+        returncode = 0
+
+    def fake_run(argv, **kw):
+        calls.append((argv, kw))
+        return R()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    other = "/var/mail/vhosts/ex.com/roy/Maildir/new/1700.M9.host"
+    assert mod.delete_remote([DOVECOT, "/etc/passwd", other]) == 0
+    argv, kw = calls[0]
+    assert argv[-1] == "xargs -0 -r rm -f --"          # constant remote command
+    assert all("Maildir" not in a for a in argv)        # no path ever in argv
+    assert kw["input"] == DOVECOT.encode() + b"\0" + other.encode() + b"\0"  # /etc/passwd dropped
+    assert "shell" not in kw
+
+
+def test_delete_remote_skips_ssh_when_nothing_valid(monkeypatch, tmp_path):
+    mod = load(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: pytest.fail("ssh called"))
+    assert mod.delete_remote(["/etc/passwd", DOVECOT + "\n"]) == 0
+
+
+@pytest.mark.parametrize("user,host", [
+    ("-oProxyCommand=sh", "vps.example.com"), ("root", "-oProxyCommand=sh"),
+    ("root", "vps example"), ("root", ""), ("ro ot", "vps.example.com"),
+])
+def test_ssh_target_rejects_option_injection(monkeypatch, tmp_path, user, host):
+    mod = load(monkeypatch, tmp_path)
+    mod.CONFIG.update(vps_ssh_user=user, vps_host=host)
+    with pytest.raises(ValueError):
+        mod.ssh_target()
+
+
 def test_refuses_network_bind_without_token():
     env = {"RMBR_HOST": "0.0.0.0", "RMBR_CONFIG": "/nonexistent", "PATH": "/usr/bin:/bin"}
     r = subprocess.run([sys.executable, str(ROOT / "rmbr.py")], env=env,

@@ -18,7 +18,6 @@ from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import hmac
 import ipaddress
-import shlex
 from pathlib import Path
 from email.header import decode_header
 
@@ -30,7 +29,24 @@ TOKEN = os.environ.get("RMBR_TOKEN", "")
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("RMBR_ALLOWED_HOSTS", "").split(",") if h.strip()}
 MAX_BODY = 64 * 1024
 # Only files under this Maildir layout can ever be deleted by /api/nuke.
-_MAILDIR_FILE = re.compile(r"^/var/mail/vhosts/[A-Za-z0-9.-]+/[A-Za-z0-9._+-]+/Maildir/new/[A-Za-z0-9._,:=-]+$")
+#
+# Each component must start with a letter/digit: no "." or ".." traversal and no
+# leading "-". Filenames allow "=" because Dovecot writes names like
+# "1700000000.M1P2.host,S=1234,W=1260" (every file in new/ has one); ":" is
+# excluded because it only appears in cur/. Used with fullmatch, never match/$,
+# since "$" also matches before a trailing newline.
+_MAILDIR_FILE = re.compile(
+    r"/var/mail/vhosts/"
+    r"[A-Za-z0-9][A-Za-z0-9.-]*/"      # domain
+    r"[A-Za-z0-9][A-Za-z0-9._+-]*/"    # user
+    r"Maildir/new/"
+    r"[A-Za-z0-9][A-Za-z0-9._,=-]*"    # message file
+)
+# The remote command is a constant. Paths go over stdin NUL-separated and xargs
+# hands them to rm as argv, so no shell ever parses a filename.
+_REMOTE_DELETE = "xargs -0 -r rm -f --"
+_SSH_USER = re.compile(r"[a-z_][a-z0-9_-]*")
+_SSH_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 REFRESH_INTERVAL = 300  # 5 minutes
 
 CONFIG_PATH = Path(os.environ.get("RMBR_CONFIG", str(Path.home() / ".rmbr" / "config.json")))
@@ -296,7 +312,7 @@ def check_emails_ssh():
     try:
         result = subprocess.run(
             ["ssh", "-o", "ConnectTimeout=10",
-             f"{CONFIG['vps_ssh_user']}@{CONFIG['vps_host']}",
+             ssh_target(),
              """
              for box in /var/mail/vhosts/*/; do
                  domain=$(basename "$box")
@@ -376,7 +392,27 @@ def _kanban_html():
 def spam_paths(emails):
     """Maildir files of messages classified as spam — the only thing /api/nuke deletes."""
     return [e["_path"] for e in emails
-            if e.get("spam") and _MAILDIR_FILE.match(e.get("_path") or "")]
+            if e.get("spam") and _MAILDIR_FILE.fullmatch(e.get("_path") or "")]
+
+
+def ssh_target():
+    """user@host from config, validated so neither can be read by ssh as an option."""
+    user, host = CONFIG["vps_ssh_user"], CONFIG["vps_host"]
+    if not (_SSH_USER.fullmatch(user or "") and _SSH_HOST.fullmatch(host or "")):
+        raise ValueError(f"invalid vps_ssh_user/vps_host: {user!r}@{host!r}")
+    return f"{user}@{host}"
+
+
+def delete_remote(paths):
+    """Delete validated Maildir files on the VPS. Returns ssh's exit code."""
+    paths = [p for p in paths if _MAILDIR_FILE.fullmatch(p)]  # re-check at the boundary
+    if not paths:
+        return 0
+    payload = b"".join(p.encode() + b"\0" for p in paths)
+    r = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", ssh_target(), _REMOTE_DELETE],
+        input=payload, capture_output=True, timeout=15)
+    return r.returncode
 
 
 def public_emails(emails):
@@ -566,12 +602,10 @@ class RmbrHandler(BaseHTTPRequestHandler):
                 self._json({"nuked": 0, "remaining": STATE["email_count"]})
                 return
             try:
-                subprocess.run(
-                    ["ssh", "-o", "ConnectTimeout=10",
-                     f"{CONFIG['vps_ssh_user']}@{CONFIG['vps_host']}",
-                     "rm -f -- " + " ".join(shlex.quote(t) for t in targets)],
-                    capture_output=True, timeout=15
-                )
+                rc = delete_remote(targets)
+                if rc != 0:
+                    self._json({"error": f"remote delete failed (ssh exit {rc})"}, 502)
+                    return
                 check_emails_ssh()
                 self._json({"nuked": len(targets), "remaining": STATE["email_count"]})
             except Exception as e:
