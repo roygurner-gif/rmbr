@@ -114,6 +114,7 @@ body { background:#0a0a0f; color:#e0e0e0; font-family:'SF Mono',Menlo,monospace;
 <div class="header">
     <div><span class="logo">RMBR<span>Quantum Operating System</span></span></div>
     <div class="header-right">
+        <span class="time" id="boardStatus" style="color:#f59e0b;margin-right:12px"></span>
         <span class="time" id="time"></span>
     </div>
 </div>
@@ -271,41 +272,102 @@ function api(path, opts = {}) {
 }
 
 // ============================================================
-// BOARD STATE -saved to localStorage
+// BOARD STATE -stored server-side in SQLite (~/.rmbr/rmbr.db)
 // ============================================================
 const DEFAULT_CARDS = {
     todo: [
-        {id:'c1', title:'Hat pricing', detail:'Nilla Nation merch -get quotes', tag:'build', due:'Tue 3pm'},
-        {id:'c2', title:'IRRRL call', detail:'Lender -rates at 5.375, you are at 6.375', tag:'money', due:'This week'},
-        {id:'c3', title:'Show HN -Cloxy', detail:'Post to Hacker News after one week', tag:'build', due:'Next week'},
-        {id:'c4', title:'Register RMBR domains', detail:'rmbr.app, tizm.io, tardcard.com', tag:'build', due:''},
-        {id:'c5', title:'Intent to File', detail:'VA.gov -locks effective date', tag:'urgent', due:'ASAP'},
-        {id:'c6', title:'DNS nillanation.com', detail:'Point to 148.230.94.100', tag:'build', due:''},
+        {id:'c1', title:'Renew passport', detail:'Check expiry; book appointment', tag:'life', due:''},
+        {id:'c2', title:'Call the dentist', detail:'Six-month cleaning', tag:'health', due:''},
+        {id:'c3', title:'Book flights', detail:'Compare fares before Friday', tag:'life', due:''},
     ],
     doing: [
-        {id:'c7', title:'VA Claim', detail:'VSO appointment Monday 9am\nBring: DD-214, denial letter, Dubai docs', tag:'urgent', due:'Mon 9am'},
-        {id:'c8', title:'Dubai doc form', detail:'Emailed -waiting for updated VA form with surgical findings', tag:'health', due:'Waiting'},
-        {id:'c9', title:'L3Harris', detail:'Interview done. BD Tech Lead UAE. Waiting on response.', tag:'money', due:'Pending'},
-        {id:'c10', title:'Quit drinking', detail:'Magnesium, hot tub, water gallon, shakes', tag:'health', due:'Starting'},
-        {id:'c11', title:'RSUs vest', detail:'Viasat -$56K at $56/share. DO NOT QUIT BEFORE THIS.', tag:'money', due:'May 6'},
+        {id:'c4', title:'Refactor side project', detail:'Click a card to add notes', tag:'build', due:''},
     ],
     done: [
-        {id:'c12', title:'L3Harris interview', detail:'BD Tech Lead -got nervous but solid', tag:'money', due:''},
-        {id:'c13', title:'nillanation.com', detail:'Site built on VPS, needs DNS flip', tag:'build', due:''},
-        {id:'c14', title:'QOS kernel', detail:'Bare metal Rust kernel -booted in QEMU', tag:'build', due:''},
-        {id:'c15', title:'RMBR dashboard', detail:'Running on :8889 with AI, calendar, email', tag:'build', due:''},
-        {id:'c16', title:'Swalwell section', detail:'Added to roygurner.com', tag:'build', due:''},
-        {id:'c17', title:'Paper XIX updated', detail:'Full hemisphere -1B people, 33K reps', tag:'build', due:''},
-        {id:'c18', title:'French scanner blocked', detail:'185.177.72.0/24 subnet blocked on VPS', tag:'build', due:''},
+        {id:'c5', title:'Pay rent', detail:'', tag:'money', due:''},
+        {id:'c6', title:'Install RMBR', detail:'Drag cards between columns', tag:'build', due:''},
     ]
 };
+const DEFAULT_DOCK = [
+    {type:'insurance', icon:'INS', title:'Health insurance', fields:{Provider:'','ID Number':'',Group:'',Phone:'',Copay:''}},
+    {type:'emergency', icon:'SOS', title:'Emergency contact', fields:{Name:'',Relationship:'',Phone:'','Alt Phone':''}},
+];
 
-let board = JSON.parse(localStorage.getItem('rmbr-board')) || JSON.parse(JSON.stringify(DEFAULT_CARDS));
+let board = {todo:[], doing:[], done:[]};
+let boardVersion = null;
 let draggedCard = null;
 let draggedFrom = null;
 
+function readLocal(key) {
+    try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; }
+}
+
+function setBoardStatus(msg) {
+    const el = document.getElementById('boardStatus');
+    if (el) el.textContent = msg || '';
+}
+
+// Saves run one at a time so quick drags can't race each other.
+let saveChain = Promise.resolve();
 function saveBoard() {
-    localStorage.setItem('rmbr-board', JSON.stringify(board));
+    saveChain = saveChain.then(async () => {
+        try {
+            const r = await api('/api/board', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({board, dock: dockCards, version: boardVersion})
+            });
+            const d = await r.json();
+            if (r.status === 409) {
+                // Another tab or device saved first: take the server copy.
+                applyServer(d);
+                setBoardStatus('board changed elsewhere - reloaded');
+            } else if (r.ok) {
+                boardVersion = d.version;
+                setBoardStatus('');
+            } else {
+                setBoardStatus('save failed: ' + (d.error || r.status));
+            }
+        } catch (e) {
+            setBoardStatus('save failed - server offline');
+        }
+    });
+    return saveChain;
+}
+
+function applyServer(d) {
+    board = Object.assign({todo:[], doing:[], done:[]}, d.board);
+    dockCards = d.dock || [];
+    boardVersion = d.version;
+    renderBoard();
+    renderDock();
+}
+
+async function loadBoard() {
+    try {
+        const r = await api('/api/board');
+        const d = await r.json();
+        if (d.initialized) {
+            applyServer(d);
+            return;
+        }
+        // First run against the database: import what this browser had in
+        // localStorage (pre-v3 boards), else start from the samples.
+        // localStorage is left untouched as a backup.
+        board = readLocal('rmbr-board') || JSON.parse(JSON.stringify(DEFAULT_CARDS));
+        dockCards = readLocal('knbn-dock') || JSON.parse(JSON.stringify(DEFAULT_DOCK));
+        boardVersion = d.version;
+        renderBoard();
+        renderDock();
+        await saveBoard();
+        setBoardStatus(readLocal('rmbr-board') ? 'imported board from this browser' : '');
+    } catch (e) {
+        setBoardStatus('server offline - showing local copy (read-only)');
+        board = readLocal('rmbr-board') || JSON.parse(JSON.stringify(DEFAULT_CARDS));
+        dockCards = readLocal('knbn-dock') || [];
+        renderBoard();
+        renderDock();
+    }
 }
 
 function renderBoard() {
@@ -509,14 +571,10 @@ const DOCK_FIELDS = {
     custom: ['Field 1','Field 2','Field 3']
 };
 
-let dockCards = JSON.parse(localStorage.getItem('knbn-dock')) || [
-    {type:'insurance', icon:'INS', title:'Vision - VSP', fields:{Provider:'VSP',ID:'',Group:'',Phone:'',Copay:'$25'}},
-    {type:'insurance', icon:'INS', title:'Health', fields:{Provider:'',ID:'',Group:'',Phone:'',Copay:''}},
-    {type:'rx', icon:'Rx', title:'Medications', fields:{Medication:'Magnesium',Dose:'400mg',Frequency:'Nightly',Pharmacy:'','Refill Date':''}},
-];
+let dockCards = [];
 let viewingDockIdx = -1;
 
-function saveDock() { localStorage.setItem('knbn-dock', JSON.stringify(dockCards)); }
+function saveDock() { saveBoard(); }
 
 function renderDock() {
     const el = document.getElementById('cardDock');
@@ -586,8 +644,7 @@ function updateTime() {
     document.getElementById('time').textContent = new Date().toLocaleString();
 }
 updateTime(); setInterval(updateTime, 1000);
-renderBoard();
-renderDock();
+loadBoard();
 loadStatus();
 setInterval(loadStatus, 60000);
 </script>

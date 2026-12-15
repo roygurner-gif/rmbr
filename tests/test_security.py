@@ -13,10 +13,11 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def load(monkeypatch, **env):
+def load(monkeypatch, tmp_path, **env):
     for k in ("RMBR_HOST", "RMBR_TOKEN", "RMBR_ALLOWED_HOSTS", "RMBR_CONFIG"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("RMBR_CONFIG", "/nonexistent/rmbr.json")
+    monkeypatch.setenv("RMBR_DB", str(tmp_path / "rmbr.db"))
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     spec = importlib.util.spec_from_file_location("rmbr_under_test", ROOT / "rmbr.py")
@@ -26,11 +27,11 @@ def load(monkeypatch, **env):
 
 
 @pytest.fixture
-def server(monkeypatch):
+def server(monkeypatch, tmp_path):
     started = []
 
     def start(**env):
-        mod = load(monkeypatch, **env)
+        mod = load(monkeypatch, tmp_path, **env)
         srv = HTTPServer(("127.0.0.1", 0), mod.RmbrHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         started.append(srv)
@@ -85,8 +86,8 @@ def test_bad_bodies(server):
     assert req(port, "POST", "/api/balance", OK, json.dumps({"balance": 5}).encode())[0] == 200
 
 
-def test_nuke_deletes_only_spam_files(monkeypatch):
-    mod = load(monkeypatch)
+def test_nuke_deletes_only_spam_files(monkeypatch, tmp_path):
+    mod = load(monkeypatch, tmp_path)
     emails = [
         {"spam": True, "_path": "/var/mail/vhosts/ex.com/roy/Maildir/new/1700.M1.host"},
         {"spam": False, "_path": "/var/mail/vhosts/ex.com/roy/Maildir/new/1700.M2.host"},

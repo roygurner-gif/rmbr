@@ -68,6 +68,122 @@ STATE = {
     "status": "ok",
 }
 
+# ============================================================
+# STORAGE — SQLite (stdlib). Everything that touches the database lives in
+# Store, so moving to Postgres later means rewriting this class only.
+# ============================================================
+DB_PATH = Path(os.environ.get("RMBR_DB", str(Path.home() / ".rmbr" / "rmbr.db")))
+COLUMNS = ("todo", "doing", "done")
+CARD_FIELDS = ("title", "detail", "notes", "tag", "due")
+MAX_BOARD_BODY = 1024 * 1024  # boards with long notes outgrow the 64 KB API limit
+
+
+class Store:
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS cards (
+        id TEXT PRIMARY KEY, col TEXT NOT NULL, position INTEGER NOT NULL,
+        title TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '',
+        due TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS dock (
+        position INTEGER PRIMARY KEY, data TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._conn() as c:
+            c.executescript(self.SCHEMA)
+        try:
+            os.chmod(self.path, 0o600)  # board holds personal data
+        except OSError:
+            pass
+
+    def _conn(self):
+        import sqlite3
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # --- key/value (balance, next bill, board version, init flag) ---
+    def get(self, key, default=None):
+        with self._conn() as c:
+            row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def put(self, key, value):
+        with self._conn() as c:
+            c.execute("INSERT INTO kv(key,value) VALUES(?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (key, json.dumps(value)))
+
+    # --- board ---
+    def board(self):
+        out = {col: [] for col in COLUMNS}
+        with self._conn() as c:
+            for r in c.execute("SELECT * FROM cards ORDER BY col, position"):
+                if r["col"] in out:
+                    out[r["col"]].append({"id": r["id"], **{f: r[f] for f in CARD_FIELDS}})
+            dock = [json.loads(r["data"]) for r in c.execute("SELECT data FROM dock ORDER BY position")]
+        return {"board": out, "dock": dock,
+                "version": self.get("board_version", 0),
+                "initialized": self.get("board_initialized", False)}
+
+    def save_board(self, board, dock, expected_version=None):
+        """Replace the whole board atomically. Returns the new version, or None
+        if expected_version is stale (another tab saved first)."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv WHERE key='board_version'").fetchone()
+            current = json.loads(row["value"]) if row else 0
+            if expected_version is not None and expected_version != current:
+                c.execute("ROLLBACK")
+                return None
+            c.execute("DELETE FROM cards")
+            for col in COLUMNS:
+                for pos, card in enumerate(board.get(col) or []):
+                    c.execute(
+                        "INSERT INTO cards(id,col,position,title,detail,notes,tag,due,updated) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (str(card.get("id") or f"c{time.time_ns()}{pos}"), col, pos,
+                         *[str(card.get(f) or "") for f in CARD_FIELDS], now))
+            c.execute("DELETE FROM dock")
+            for pos, item in enumerate(dock or []):
+                c.execute("INSERT INTO dock(position,data) VALUES(?,?)", (pos, json.dumps(item)))
+            new = current + 1
+            for k, v in (("board_version", new), ("board_initialized", True)):
+                c.execute("INSERT INTO kv(key,value) VALUES(?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, json.dumps(v)))
+        return new
+
+
+def valid_board(data):
+    """Shape check for POST /api/board: {board:{todo:[...],...}, dock:[...]}."""
+    board, dock = data.get("board"), data.get("dock", [])
+    if not isinstance(board, dict) or not isinstance(dock, list):
+        return False
+    for col in COLUMNS:
+        cards = board.get(col, [])
+        if not isinstance(cards, list) or not all(isinstance(c, dict) for c in cards):
+            return False
+    return all(isinstance(d, dict) for d in dock)
+
+
+STORE = None
+
+
+def store():
+    global STORE
+    if STORE is None:
+        STORE = Store(DB_PATH)
+        STATE["bank_balance"] = STORE.get("bank_balance")
+        STATE["next_bill"] = STORE.get("next_bill")
+    return STORE
+
 def check_calendar():
     """Pull upcoming events from macOS Calendar via icalBuddy."""
     try:
@@ -243,8 +359,10 @@ def get_password(user):
 
 def set_balance(balance, next_bill=None):
     STATE["bank_balance"] = balance
+    store().put("bank_balance", balance)
     if next_bill:
         STATE["next_bill"] = next_bill
+        store().put("next_bill", next_bill)
 
 def _kanban_html():
     """Locate kanban.html — same dir as this script, or ./web/, or ../web/."""
@@ -320,12 +438,12 @@ class RmbrHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _body_json(self):
+    def _body_json(self, limit=MAX_BODY):
         try:
             n = int(self.headers.get("Content-Length", 0))
         except ValueError:
             n = -1
-        if n < 0 or n > MAX_BODY:
+        if n < 0 or n > limit:
             self._json({"error": "body too large"}, 413)
             return None
         try:
@@ -348,6 +466,8 @@ class RmbrHandler(BaseHTTPRequestHandler):
             self._json({"events": STATE["calendar"]})
         elif self.path == "/api/status":
             self._json(public_state())
+        elif self.path == "/api/board":
+            self._json(store().board())
         elif self.path == "/api/refresh":
             check_emails_ssh()
             check_calendar()
@@ -364,14 +484,24 @@ class RmbrHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._guard():
             return
-        if self.path not in ("/api/balance", "/api/ask", "/api/nuke"):
+        if self.path not in ("/api/balance", "/api/ask", "/api/nuke", "/api/board"):
             self.send_error(404)
             return
-        data = self._body_json()
+        data = self._body_json(MAX_BOARD_BODY if self.path == "/api/board" else MAX_BODY)
         if data is None:
             return
 
-        if self.path == "/api/balance":
+        if self.path == "/api/board":
+            if not valid_board(data):
+                self._json({"error": "expected {board:{todo,doing,done}, dock:[]}"}, 400)
+                return
+            version = store().save_board(data["board"], data.get("dock", []),
+                                         data.get("version"))
+            if version is None:
+                self._json({"error": "stale board — reload", **store().board()}, 409)
+            else:
+                self._json({"saved": True, "version": version})
+        elif self.path == "/api/balance":
             set_balance(data.get("balance"), data.get("next_bill"))
             self._json({"updated": True})
         elif self.path == "/api/ask":
@@ -394,6 +524,13 @@ class RmbrHandler(BaseHTTPRequestHandler):
                     context_parts.append("Real emails:\n" + "\n".join(email_lines))
             else:
                 context_parts.append("Emails: Inbox zero")
+            board = store().board()["board"]
+            for col in ("doing", "todo"):
+                cards = board.get(col, [])[:15]
+                if cards:
+                    lines = [f"- {c['title']}" + (f" (due {c['due']})" if c["due"] else "")
+                             + (f": {c['detail'][:80]}" if c["detail"] else "") for c in cards]
+                    context_parts.append(f"Board {col.upper()}:\n" + "\n".join(lines))
 
             context = "\n".join(context_parts)
             today = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
@@ -662,6 +799,7 @@ if __name__ == "__main__":
                  "and balance would be open to the network. Set RMBR_TOKEN or use 127.0.0.1.")
     print(f"  [RMBR] Dashboard on http://{HOST}:{PORT}" + ("  (token required: open /#token=...)" if TOKEN else ""))
     print(f"  [RMBR] Local LLM: {CONFIG['local_llm_model']} @ {CONFIG['local_llm_url']}")
+    print(f"  [RMBR] Board DB: {store().path}")
     if CONFIG["vps_host"]:
         print(f"  [RMBR] Mail check via SSH to {CONFIG['vps_host']}")
     else:
